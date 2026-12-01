@@ -48,10 +48,7 @@ module Coverband
       ###
       def track_key(payload)
         if (file = payload[:identifier])
-          if newly_seen_key?(file)
-            @logged_keys << file
-            @keys_to_record << file if track_file?(file)
-          end
+          log_key(file) { track_file?(file) } if newly_seen_key?(file)
         end
 
         ###
@@ -63,8 +60,7 @@ module Coverband
         return unless (layout_file = payload[:layout])
         return unless newly_seen_key?(layout_file)
 
-        @logged_keys << layout_file
-        @keys_to_record << layout_file if track_file?(layout_file, layout: true)
+        log_key(layout_file) { track_file?(layout_file, layout: true) }
       end
 
       def used_keys
@@ -105,8 +101,7 @@ module Coverband
 
         filename = "#{@project_directory}/#{filename}"
         storage.delete_entry(filename)
-        @logged_keys.delete(filename)
-        @keys_to_record.delete(filename)
+        forget_key(filename)
       end
 
       private

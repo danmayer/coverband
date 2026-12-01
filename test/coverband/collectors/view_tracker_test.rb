@@ -194,6 +194,46 @@ class ViewTrackerTest < Minitest::Test
 
   protected
 
+  test "a view tracked while save_report is writing is stored by the next save_report" do
+    Coverband::Collectors::ViewTracker.expects(:supported_version?).returns(true)
+    root = File.expand_path(Coverband.configuration.root)
+    first = "#{root}/app/views/first.html.erb"
+    late = "#{root}/app/views/late.html.erb"
+    tracker = Coverband::Collectors::ViewTracker.new(store: fake_store, roots: "dir")
+    tracker.track_key(identifier: first)
+
+    # a request thread renders a view while the reporting thread is mid write
+    storage = tracker.send(:storage)
+    hook = -> { Thread.new { tracker.track_key(identifier: late) }.join }
+    storage.define_singleton_method(:record) do |payload|
+      hook, run = nil, hook
+      run&.call
+      super(payload)
+    end
+
+    tracker.save_report
+    tracker.save_report
+
+    assert_includes tracker.used_keys.keys, late
+    assert_includes tracker.used_keys.keys, first
+  end
+
+  test "keys stay pending when the store write raises" do
+    Coverband::Collectors::ViewTracker.expects(:supported_version?).returns(true)
+    file_path = "#{File.expand_path(Coverband.configuration.root)}/file"
+    tracker = Coverband::Collectors::ViewTracker.new(store: fake_store, roots: "dir")
+    tracker.track_key(identifier: file_path)
+
+    tracker.send(:storage).stubs(:record).raises(StandardError, "boom")
+    tracker.save_report
+    assert_equal [file_path], tracker.keys_to_record
+
+    tracker.send(:storage).unstub(:record)
+    tracker.save_report
+    assert_equal [], tracker.keys_to_record
+    assert_equal [file_path], tracker.used_keys.keys
+  end
+
   def fake_store
     @fake_store ||= Coverband::Adapters::RedisStore.new(Coverband::Test.redis, redis_namespace: "coverband_test")
   end

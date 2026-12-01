@@ -216,6 +216,44 @@ class QueryBurstTrackerTest < Minitest::Test
       "retained work has to land without waiting for the next burst"
   end
 
+  test "an observation made while save_report is writing is stored by the next save_report" do
+    subject = tracker
+    key = "controller:users#index"
+    subject.track_key(key: key, queries: 1, sql_time_ms: 1.0)
+
+    storage = subject.send(:storage)
+    hook = -> { Thread.new { subject.track_key(key: key, queries: 2, sql_time_ms: 2.0) }.join }
+    storage.define_singleton_method(:record) do |payload|
+      hook, run = nil, hook
+      run&.call
+      super(payload)
+    end
+
+    subject.save_report
+    subject.save_report
+
+    stats = subject.used_key_stats[key]
+    assert_equal 2, stats["requests"]
+    assert_equal 3, stats["total_queries"]
+  end
+
+  test "stats from a failed write are merged with stats observed since" do
+    subject = tracker
+    key = "controller:users#index"
+    subject.track_key(key: key, queries: 1, sql_time_ms: 1.0)
+
+    subject.send(:storage).stubs(:record).raises(StandardError, "boom")
+    subject.save_report
+    subject.track_key(key: key, queries: 2, sql_time_ms: 2.0)
+
+    subject.send(:storage).unstub(:record)
+    subject.save_report
+
+    stats = subject.used_key_stats[key]
+    assert_equal 2, stats["requests"]
+    assert_equal 3, stats["total_queries"]
+  end
+
   def fake_store
     @fake_store ||= Coverband::Adapters::RedisStore.new(Coverband::Test.redis, redis_namespace: "coverband_test")
   end
