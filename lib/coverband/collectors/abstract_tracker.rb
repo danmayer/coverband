@@ -30,6 +30,9 @@ module Coverband
 
         @logged_keys = Set.new
         @keys_to_record = Set.new
+        # guards both key sets: request threads add to them while a reporting
+        # thread takes the pending keys out to write them
+        @keys_mutex = Mutex.new
       end
 
       ###
@@ -55,10 +58,7 @@ module Coverband
       ###
       def track_key(key)
         if key
-          if newly_seen_key?(key)
-            @logged_keys << key
-            @keys_to_record << key if track_key?(key)
-          end
+          log_key(key) { track_key?(key) } if newly_seen_key?(key)
         end
       end
 
@@ -108,8 +108,7 @@ module Coverband
         return unless storage
 
         storage.delete_entry(key)
-        @logged_keys.delete(key)
-        @keys_to_record.delete(key)
+        forget_key(key)
       end
 
       # loss the storage layer noticed and repaired as best it could, surfaced so
@@ -137,12 +136,24 @@ module Coverband
       ###
       UNSTORED_STATES = %i[failed unavailable].freeze
 
+      ###
+      # The pending keys are taken out under the lock before the write, so a key
+      # another thread tracks while the store round trip is in flight lands in
+      # the fresh set and goes out next cycle. Clearing afterwards instead would
+      # drop it, and since it is already logged it would never be queued again.
+      ###
       def save_report
         return unless storage
 
         forget_deleted_keys
-        result = storage.record(delta_to_record)
-        @keys_to_record.clear unless UNSTORED_STATES.include?(result)
+        pending = take_keys_to_record
+        begin
+          result = storage.record(delta_to_record(pending))
+        rescue
+          requeue_keys(pending)
+          raise
+        end
+        requeue_keys(pending) if UNSTORED_STATES.include?(result)
         recover_dropped_keys
       rescue => e
         # we don't want to raise errors if Coverband can't reach its store.
@@ -165,19 +176,58 @@ module Coverband
 
       protected
 
-      def delta_to_record
-        return {} if @keys_to_record.empty?
+      def delta_to_record(keys)
+        return {} if keys.empty?
 
         reported_time = Time.now.to_i
-        @keys_to_record.each_with_object({}) { |key, hash| hash[key.to_s] = reported_time }
+        keys.each_with_object({}) { |key, hash| hash[key.to_s] = reported_time }
+      end
+
+      ###
+      # Records a first sighting. Callers check newly_seen_key? first without
+      # the lock, so the hot path of an already seen key never contends; the
+      # check is repeated here so two threads racing on one key log it once.
+      ###
+      def log_key(key)
+        @keys_mutex.synchronize do
+          next unless @logged_keys.add?(key)
+
+          @keys_to_record << key if yield
+        end
+      end
+
+      def forget_key(key)
+        @keys_mutex.synchronize do
+          @logged_keys.delete(key)
+          @keys_to_record.delete(key)
+        end
+      end
+
+      def take_keys_to_record
+        @keys_mutex.synchronize do
+          pending = @keys_to_record
+          @keys_to_record = Set.new
+          pending
+        end
+      end
+
+      def requeue_keys(keys)
+        return if keys.empty?
+
+        @keys_mutex.synchronize { @keys_to_record.merge(keys) }
       end
 
       # a key another process cleared has to leave the dedupe set, or a later
       # genuine use of it would never be enqueued again
       def forget_deleted_keys
-        storage.newly_tombstoned.each do |key|
-          @logged_keys.delete_if { |logged| logged.to_s == key }
-          @keys_to_record.delete_if { |pending| pending.to_s == key }
+        tombstoned = storage.newly_tombstoned
+        return if tombstoned.empty?
+
+        @keys_mutex.synchronize do
+          tombstoned.each do |key|
+            @logged_keys.delete_if { |logged| logged.to_s == key }
+            @keys_to_record.delete_if { |pending| pending.to_s == key }
+          end
         end
       end
 
@@ -190,10 +240,18 @@ module Coverband
         case change.cause
         when Storage::GenerationChange::POINTER_EVICTION,
           Storage::GenerationChange::DOCUMENT_EVICTION
-          @logged_keys.each { |key| @keys_to_record << key if track_key?(key) }
+          requeue_logged_keys
         when Storage::GenerationChange::OPERATOR_RESET
-          @logged_keys.clear
-          @keys_to_record.clear
+          @keys_mutex.synchronize do
+            @logged_keys.clear
+            @keys_to_record.clear
+          end
+        end
+      end
+
+      def requeue_logged_keys
+        @keys_mutex.synchronize do
+          @logged_keys.each { |key| @keys_to_record << key if track_key?(key) }
         end
       end
 
@@ -215,7 +273,7 @@ module Coverband
         return if @recovered_loss_at == loss.at
 
         @recovered_loss_at = loss.at
-        @logged_keys.each { |key| @keys_to_record << key if track_key?(key) }
+        requeue_logged_keys
       end
 
       def newly_seen_key?(key)

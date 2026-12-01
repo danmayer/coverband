@@ -101,9 +101,18 @@ module Coverband
         # and a quiet cycle is the only chance it gets to flush it
         return if @pending_stats.empty? && storage.pending_size.zero?
 
-        delta = @pending_stats.each_with_object({}) { |(key, stats), h| h[key] = stats.to_json }
-        result = storage.record(delta)
-        @pending_stats.clear unless UNSTORED_STATES.include?(result)
+        # taken out under the lock before the write, so observations made while
+        # the store round trip is in flight go out next cycle instead of being
+        # cleared away unsaved
+        pending = take_pending_stats
+        delta = pending.each_with_object({}) { |(key, stats), h| h[key] = stats.to_json }
+        begin
+          result = storage.record(delta)
+        rescue
+          requeue_pending_stats(pending)
+          raise
+        end
+        requeue_pending_stats(pending) if UNSTORED_STATES.include?(result)
       rescue => e
         logger&.error "Coverband: #{self.class.name} failed to store, error #{e.class.name} info #{e.message}"
       end
@@ -128,13 +137,15 @@ module Coverband
         super
         # counters are not reconstructible from local state the way presence
         # keys are, so an eviction loses them either way
-        @pending_stats&.clear if change.cause == Storage::GenerationChange::OPERATOR_RESET
+        return unless change.cause == Storage::GenerationChange::OPERATOR_RESET
+
+        @keys_mutex.synchronize { @pending_stats&.clear }
       end
 
       public
 
       def clear_key!(key)
-        @pending_stats&.delete(key.to_s) if key
+        @keys_mutex.synchronize { @pending_stats&.delete(key.to_s) } if key
         super
       end
 
@@ -185,8 +196,33 @@ module Coverband
         context[:sql_time_ms] += ms
       end
 
+      def take_pending_stats
+        @keys_mutex.synchronize do
+          pending = @pending_stats
+          @pending_stats = {}
+          pending
+        end
+      end
+
+      # a write that did not land puts its stats back, summed with anything
+      # observed since, so nothing is lost and nothing is counted twice
+      def requeue_pending_stats(pending)
+        return if pending.empty?
+
+        @keys_mutex.synchronize do
+          pending.each do |key, stats|
+            current = @pending_stats[key]
+            @pending_stats[key] = current ? merge_stats(stats, current) : stats
+          end
+        end
+      end
+
       def record_observation(key, query_count, sql_time_ms)
         key = key.to_s
+        @keys_mutex.synchronize { accumulate_observation(key, query_count, sql_time_ms) }
+      end
+
+      def accumulate_observation(key, query_count, sql_time_ms)
         stats = @pending_stats[key] || default_stats
 
         stats["requests"] += 1

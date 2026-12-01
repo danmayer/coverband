@@ -45,10 +45,7 @@ module Coverband
           }
         end
 
-        if newly_seen_key?(route)
-          @logged_keys << route
-          @keys_to_record << route if track_key?(route)
-        end
+        log_key(route) { track_key?(route) } if newly_seen_key?(route)
       end
 
       def self.supported_version?
